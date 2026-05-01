@@ -3,6 +3,7 @@
 import email
 import logging
 import re
+import ssl
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -40,11 +41,25 @@ class ImapClient:
         Raises:
             ConnectionError: If connection fails
         """
+        # CRITICAL: tear down any existing client BEFORE opening a new socket.
+        # If we don't, the old socket gets orphaned and Dovecot continues to
+        # see it as a live session until the server-side idle timeout fires
+        # (often 30+ minutes). Repeated reconnects then exhaust
+        # mail_max_userip_connections and new logins start failing silently.
+        if self.client is not None:
+            self._force_close_client()
         try:
+            # Create SSL context that respects verify_ssl setting
+            ssl_context = ssl.create_default_context()
+            if hasattr(self.config, 'verify_ssl') and not self.config.verify_ssl:
+                ssl_context.check_hostname = False
+                ssl_context.verify_mode = ssl.CERT_NONE
+            
             self.client = imapclient.IMAPClient(
                 self.config.host, 
                 port=self.config.port, 
                 ssl=self.config.use_ssl,
+                ssl_context=ssl_context
             )
             
             # Use OAuth2 for Gmail if configured
@@ -74,25 +89,69 @@ class ImapClient:
             logger.error(f"Failed to connect to IMAP server: {e}")
             raise ConnectionError(f"Failed to connect to IMAP server: {e}")
     
+    def _force_close_client(self) -> None:
+        """Tear down self.client unconditionally, closing the socket if logout fails.
+        
+        Used by both disconnect() and connect() to guarantee no orphaned sockets
+        are left holding sessions on the IMAP server.
+        """
+        if not self.client:
+            return
+        client = self.client
+        # Reset state first so concurrent ensure_connected() calls cannot reuse
+        # a half-closed client.
+        self.client = None
+        self.connected = False
+        self.current_folder = None
+        try:
+            client.logout()
+        except Exception as e:
+            logger.warning(f"IMAP logout failed, falling back to socket shutdown: {e}")
+            # imapclient stores the underlying socket on _imap.sock; if logout
+            # didn't get clean acknowledgment we forcibly close the TCP socket
+            # so the server detects the disconnect immediately.
+            try:
+                sock = getattr(getattr(client, "_imap", None), "sock", None)
+                if sock is not None:
+                    try:
+                        import socket as _socket
+                        sock.shutdown(_socket.SHUT_RDWR)
+                    except Exception:
+                        pass
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+            except Exception as inner:
+                logger.warning(f"Socket shutdown also failed: {inner}")
+    
     def disconnect(self) -> None:
         """Disconnect from IMAP server."""
         if self.client:
-            try:
-                self.client.logout()
-            except Exception as e:
-                logger.warning(f"Error during IMAP logout: {e}")
-            finally:
-                self.client = None
-                self.connected = False
-                logger.info("Disconnected from IMAP server")
+            self._force_close_client()
+            logger.info("Disconnected from IMAP server")
     
     def ensure_connected(self) -> None:
         """Ensure that we are connected to the IMAP server.
         
+        The bare `self.connected` boolean lies after a server-side timeout
+        (Dovecot drops idle clients after a few minutes). We send a cheap NOOP
+        to verify the socket is actually alive; if that fails we reconnect.
+        
         Raises:
             ConnectionError: If connection fails
         """
-        if not self.connected:
+        if not self.connected or self.client is None:
+            self.connect()
+            return
+        # Liveness check: NOOP is the cheapest IMAP command and forces a
+        # round-trip so we detect a dead socket here (where we can recover)
+        # rather than mid-search (where the error is swallowed).
+        try:
+            self.client.noop()
+        except Exception as e:
+            logger.warning(f"IMAP NOOP failed, reconnecting: {e}")
+            self._force_close_client()
             self.connect()
     
     def get_capabilities(self) -> List[str]:
@@ -568,6 +627,32 @@ class ImapClient:
             logger.error(f"Failed to delete email: {e}")
             return False
     
+
+    def create_folder(self, folder_name: str) -> bool:
+        """Create a new IMAP folder.
+        
+        Args:
+            folder_name: Full folder path using dot notation
+            
+        Returns:
+            True if successful
+        """
+        self.ensure_connected()
+        
+        try:
+            existing_folders = self.list_folders(refresh=True)
+            if folder_name in existing_folders:
+                raise ValueError(f"Folder already exists: {folder_name}")
+            
+            self.client.create_folder(folder_name)
+            self.folder_cache.clear()
+            
+            logger.info(f"Created folder: {folder_name}")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to create folder: {e}")
+            raise
+
     def _get_drafts_folder(self) -> str:
         """Get the drafts folder name for the current server.
         

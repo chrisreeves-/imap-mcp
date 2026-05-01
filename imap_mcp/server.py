@@ -12,6 +12,7 @@ from imap_mcp.config import ServerConfig, load_config
 from imap_mcp.imap_client import ImapClient
 from imap_mcp.resources import register_resources
 from imap_mcp.tools import register_tools
+from imap_mcp.smtp_client import SmtpClient
 from imap_mcp.mcp_protocol import extend_server
 
 # Set up logging
@@ -43,14 +44,29 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict]:
         raise TypeError("Invalid server configuration")
     
     imap_client = ImapClient(config.imap, config.allowed_folders)
+
+    # SMTP is optional. If config.smtp is None, sending is disabled but the
+    # server still works for read/draft operations.
+    smtp_client = SmtpClient(config.smtp) if config.smtp else None
     
     try:
         # Connect to IMAP server
         logger.info("Connecting to IMAP server...")
         imap_client.connect()
         
-        # Yield the context with the IMAP client
-        yield {"imap_client": imap_client}
+        if smtp_client:
+            logger.info(
+                "SMTP send enabled (host=%s port=%s starttls=%s ssl=%s)",
+                config.smtp.host,
+                config.smtp.port,
+                config.smtp.use_starttls,
+                config.smtp.use_ssl,
+            )
+        else:
+            logger.info("SMTP send disabled (no smtp config)")
+
+        # Yield the context with the IMAP client (and SMTP client if available)
+        yield {"imap_client": imap_client, "smtp_client": smtp_client}
     finally:
         # Disconnect from IMAP server
         logger.info("Disconnecting from IMAP server...")
@@ -77,8 +93,7 @@ def create_server(config_path: Optional[str] = None, debug: bool = False) -> Fas
     # Create MCP server with all the necessary capabilities
     server = FastMCP(
         "IMAP",
-        description="IMAP Model Context Protocol server for email processing",
-        version="0.1.0",
+        instructions="IMAP Model Context Protocol server for email processing",
         lifespan=server_lifespan,
     )
     

@@ -275,6 +275,240 @@ def register_tools(mcp: FastMCP, imap_client: ImapClient) -> None:
     
     # Search for emails
     @mcp.tool()
+    async def create_folder(
+        folder_name: str,
+        ctx: Context,
+    ) -> str:
+        """Create a new IMAP folder.
+        
+        Args:
+            folder_name: Full folder path using dot notation (e.g., 'Folders.NewService')
+            ctx: MCP context
+            
+        Returns:
+            Success message or error message
+        """
+        client = get_client_from_context(ctx)
+        
+        try:
+            success = client.create_folder(folder_name)
+            if success:
+                return f"Successfully created folder: {folder_name}"
+            else:
+                return "Failed to create folder"
+        except ValueError as ve:
+            logger.error(f"Validation error: {ve}")
+            return f"Error: {ve}"
+        except Exception as e:
+            logger.error(f"Error creating folder: {e}")
+            return f"Error: {e}"
+
+
+    @mcp.tool()
+    async def list_folders(
+        ctx: Context,
+        refresh: bool = False,
+        prefix: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> str:
+        """List available IMAP folders.
+
+        Returns the full folder hierarchy using dot notation (e.g. 'Folders.AWS',
+        'Friends and Family.David Reeves'). Cached on the client between calls
+        unless refresh=True.
+
+        Args:
+            refresh: Force refresh the folder cache from the server (default: False)
+            prefix: Optional prefix filter (e.g. 'Folders.AWS' returns only paths
+                whose name starts with that string, case-sensitive, exact match)
+            limit: Optional maximum number of folder paths to return after filtering
+            ctx: MCP context
+
+        Returns:
+            JSON-formatted object with 'count' (total matching), 'returned' (after
+            limit), and 'folders' (list of folder path strings).
+        """
+        client = get_client_from_context(ctx)
+
+        try:
+            folders = client.list_folders(refresh=refresh)
+
+            if prefix:
+                folders = [f for f in folders if f.startswith(prefix)]
+
+            total = len(folders)
+
+            if limit is not None and limit >= 0:
+                folders = folders[:limit]
+
+            return json.dumps({
+                "count": total,
+                "returned": len(folders),
+                "folders": folders,
+            }, indent=2)
+        except Exception as e:
+            logger.error(f"Error listing folders: {e}")
+            return f"Error: {e}"
+
+    # Get folder metadata via read-only IMAP SELECT
+    @mcp.tool()
+    async def get_folder(
+        folder: str,
+        ctx: Context,
+    ) -> str:
+        """Get folder metadata: message counts, UID info, flags.
+
+        Performs a read-only IMAP SELECT on the folder. Useful for checking
+        whether a folder exists, how many messages it contains, and how many
+        are unread, without fetching any email bodies.
+
+        Args:
+            folder: Full folder path using dot notation (e.g. 'INBOX',
+                'Folders.AWS', 'Reports.Backup Reports.Vanguard')
+            ctx: MCP context
+
+        Returns:
+            JSON-formatted object with folder name and IMAP SELECT response
+            fields: exists (total messages), recent, uidnext, uidvalidity,
+            unseen, flags, permanentflags. Includes a 'raw' field with the
+            full normalized SELECT response.
+        """
+        client = get_client_from_context(ctx)
+
+        def _normalize(value):
+            if isinstance(value, bytes):
+                return value.decode("utf-8", errors="replace")
+            if isinstance(value, (list, tuple)):
+                return [_normalize(v) for v in value]
+            if isinstance(value, dict):
+                return {_normalize(k): _normalize(v) for k, v in value.items()}
+            return value
+
+        try:
+            result = client.select_folder(folder, readonly=True)
+            normalized = _normalize(result)
+
+            output = {"folder": folder, "raw": normalized}
+
+            for key in ("EXISTS", "RECENT", "UIDNEXT", "UIDVALIDITY", "UNSEEN",
+                        "FLAGS", "PERMANENTFLAGS"):
+                if key in normalized:
+                    output[key.lower()] = normalized[key]
+
+            return json.dumps(output, indent=2, default=str)
+        except ValueError as ve:
+            logger.error(f"Validation error for folder {folder}: {ve}")
+            return f"Error: {ve}"
+        except ConnectionError as ce:
+            logger.error(f"Connection error selecting folder {folder}: {ce}")
+            return f"Error: {ce}"
+        except Exception as e:
+            logger.error(f"Error getting folder {folder}: {e}")
+            return f"Error: {e}"
+
+    @mcp.tool()
+    async def get_email(
+        folder: str,
+        uid: int,
+        ctx: Context,
+        include_html: bool = False,
+        include_headers: bool = False,
+        max_body_chars: Optional[int] = None,
+    ) -> str:
+        """Get full email content (body, headers, metadata) by UID.
+
+        Fetches the full email body using IMAP BODY.PEEK[] so the message is
+        NOT marked as read. Returns plain text body by default; set
+        include_html=True to also include HTML.
+
+        Args:
+            folder: Folder containing the email (e.g. 'INBOX', 'Folders.AWS')
+            uid: Email UID (from search_emails results)
+            ctx: MCP context
+            include_html: Include the HTML body alongside text (default False)
+            include_headers: Include all RFC headers as a dict (default False)
+            max_body_chars: Truncate text/html bodies to this many characters
+                (default None = no limit)
+
+        Returns:
+            JSON object with: uid, folder, message_id, subject, from, to, cc,
+            bcc, date, flags, in_reply_to, references, body_text, attachments
+            (filename/type/size/content_id, no content), and optionally
+            body_html and headers when requested.
+        """
+        client = get_client_from_context(ctx)
+
+        try:
+            email_obj = client.fetch_email(uid, folder)
+            if not email_obj:
+                return json.dumps({
+                    "error": f"Email with UID {uid} not found in folder {folder}"
+                }, indent=2)
+
+            body_text_full = email_obj.content.text or ""
+            body_html_full = email_obj.content.html or ""
+
+            body_text = body_text_full
+            body_html = body_html_full
+
+            if max_body_chars is not None and max_body_chars > 0:
+                if len(body_text_full) > max_body_chars:
+                    remaining = len(body_text_full) - max_body_chars
+                    body_text = (
+                        body_text_full[:max_body_chars]
+                        + f"\n\n[...truncated, {remaining} more chars]"
+                    )
+                if include_html and len(body_html_full) > max_body_chars:
+                    remaining = len(body_html_full) - max_body_chars
+                    body_html = (
+                        body_html_full[:max_body_chars]
+                        + f"\n\n[...truncated, {remaining} more chars]"
+                    )
+
+            result = {
+                "uid": email_obj.uid,
+                "folder": email_obj.folder,
+                "message_id": email_obj.message_id,
+                "subject": email_obj.subject,
+                "from": str(email_obj.from_),
+                "to": [str(a) for a in email_obj.to],
+                "cc": [str(a) for a in email_obj.cc],
+                "bcc": [str(a) for a in email_obj.bcc],
+                "date": email_obj.date.isoformat() if email_obj.date else None,
+                "flags": email_obj.flags,
+                "in_reply_to": email_obj.in_reply_to,
+                "references": email_obj.references,
+                "body_text": body_text,
+                "attachments": [
+                    {
+                        "filename": a.filename,
+                        "content_type": a.content_type,
+                        "size": a.size,
+                        "content_id": a.content_id,
+                    }
+                    for a in email_obj.attachments
+                ],
+            }
+
+            if include_html:
+                result["body_html"] = body_html
+
+            if include_headers:
+                result["headers"] = email_obj.headers
+
+            return json.dumps(result, indent=2, default=str)
+
+        except ValueError as ve:
+            logger.error(f"Validation error fetching email: {ve}")
+            return json.dumps({"error": f"Validation error: {ve}"}, indent=2)
+        except ConnectionError as ce:
+            logger.error(f"Connection error fetching email: {ce}")
+            return json.dumps({"error": f"Connection error: {ce}"}, indent=2)
+        except Exception as e:
+            logger.error(f"Error fetching email UID {uid} from {folder}: {e}")
+            return json.dumps({"error": f"Error: {e}"}, indent=2)
+
+    @mcp.tool()
     async def search_emails(
         query: str,
         ctx: Context,
@@ -318,32 +552,55 @@ def register_tools(mcp: FastMCP, imap_client: ImapClient) -> None:
         folders_to_search = [folder] if folder else client.list_folders()
         results = []
         
+        errors = []
         for current_folder in folders_to_search:
-            try:
-                # Search for emails
-                uids = client.search(search_criteria, folder=current_folder)
-                
-                # Limit results and sort by newest first
-                uids = sorted(uids, reverse=True)[:limit]
-                
-                if uids:
-                    # Fetch emails
-                    emails = client.fetch_emails(uids, folder=current_folder)
+            attempts = 0
+            while True:
+                attempts += 1
+                try:
+                    # Search for emails
+                    uids = client.search(search_criteria, folder=current_folder)
                     
-                    # Create summaries
-                    for uid, email_obj in emails.items():
-                        results.append({
-                            "uid": uid,
-                            "folder": current_folder,
-                            "from": str(email_obj.from_),
-                            "to": [str(to) for to in email_obj.to],
-                            "subject": email_obj.subject,
-                            "date": email_obj.date.isoformat() if email_obj.date else None,
-                            "flags": email_obj.flags,
-                            "has_attachments": len(email_obj.attachments) > 0,
-                        })
-            except Exception as e:
-                logger.warning(f"Error searching folder {current_folder}: {e}")
+                    # Limit results and sort by newest first
+                    uids = sorted(uids, reverse=True)[:limit]
+                    
+                    if uids:
+                        # Fetch emails
+                        emails = client.fetch_emails(uids, folder=current_folder)
+                        
+                        # Create summaries
+                        for uid, email_obj in emails.items():
+                            results.append({
+                                "uid": uid,
+                                "folder": current_folder,
+                                "from": str(email_obj.from_),
+                                "to": [str(to) for to in email_obj.to],
+                                "subject": email_obj.subject,
+                                "date": email_obj.date.isoformat() if email_obj.date else None,
+                                "flags": email_obj.flags,
+                                "has_attachments": len(email_obj.attachments) > 0,
+                            })
+                    break
+                except Exception as e:
+                    msg = f"Error searching folder {current_folder}: {e}"
+                    logger.warning(msg)
+                    # On the first failure force a reconnect and retry once;
+                    # this rescues the common case where the IMAP socket has
+                    # been silently killed by the server (idle timeout).
+                    if attempts == 1:
+                        try:
+                            client.disconnect()
+                            client.connect()
+                            logger.info("Reconnected after IMAP error, retrying once")
+                            continue
+                        except Exception as reconnect_err:
+                            logger.error(f"Reconnect failed: {reconnect_err}")
+                    errors.append(msg)
+                    break
+        # Surface errors to the caller instead of returning [] silently — the
+        # original behaviour made connection problems look like empty mailboxes.
+        if errors and not results:
+            return json.dumps({"error": "; ".join(errors)}, indent=2)
         
         # Sort results by date (newest first)
         results.sort(
@@ -543,3 +800,148 @@ def register_tools(mcp: FastMCP, imap_client: ImapClient) -> None:
             result["message"] = f"Error: {e}"
         
         return result
+
+
+    # ---------------------------------------------------------------
+    # send_email — added 2026-04-26
+    # Builds a fresh outgoing message and transmits it via SMTP. The
+    # SmtpClient is pulled from the lifespan context, which is None
+    # unless an `smtp:` block is present in config.yaml (or SMTP_*
+    # env vars are set). When sending succeeds and append_to_sent
+    # is true, a copy is APPENDed to the Sent folder via IMAP so the
+    # message lands where mail clients expect.
+    # ---------------------------------------------------------------
+    @mcp.tool()
+    async def send_email(
+        to: List[str],
+        subject: str,
+        body: str,
+        ctx: Context,
+        cc: Optional[List[str]] = None,
+        bcc: Optional[List[str]] = None,
+        body_html: Optional[str] = None,
+        in_reply_to: Optional[str] = None,
+        references: Optional[List[str]] = None,
+        from_address: Optional[str] = None,
+        append_to_sent: bool = True,
+        delete_draft_uid: Optional[int] = None,
+        delete_draft_folder: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Send an email via SMTP, optionally APPEND to Sent and delete a draft.
+
+        Builds a fresh RFC-5322 message from the supplied fields and submits it
+        to the configured SMTP server. On success, the message is also
+        APPENDed to the Sent folder via IMAP (matching what a mail client
+        does) so it appears in the user's normal mail folder structure.
+
+        Args:
+            to: List of recipient addresses (strings, e.g. ['a@b.com',
+                'Name <c@d.com>']). At least one of to/cc/bcc must be set.
+            subject: Subject line.
+            body: Plain-text body.
+            ctx: MCP context (injected).
+            cc: Optional CC recipients.
+            bcc: Optional BCC recipients (header is stripped before
+                transmission; recipients still receive it via the
+                envelope).
+            body_html: Optional HTML alternative; produces a
+                multipart/alternative message.
+            in_reply_to: Optional Message-ID being replied to (creates the
+                In-Reply-To header).
+            references: Optional list of Message-IDs forming the References
+                header (for thread continuity).
+            from_address: Override From address. Defaults to the SMTP
+                config's from_address (which itself defaults to the SMTP
+                username, which defaults to the IMAP username).
+            append_to_sent: If True (default), APPEND a copy of the sent
+                message to the Sent folder via IMAP.
+            delete_draft_uid: If set, delete this UID from the Drafts (or
+                specified) folder after a successful send. Use this when
+                you've drafted via draft_reply_tool and now want to send +
+                clean up.
+            delete_draft_folder: Folder containing the draft to delete.
+                Defaults to the IMAP server's drafts folder.
+
+        Returns:
+            Dict with status, message_id, recipients, sent_folder,
+            sent_uid, append_error, draft_deleted.
+        """
+        try:
+            smtp = get_smtp_client_from_context(ctx)
+        except RuntimeError:
+            return {
+                "status": "error",
+                "error": (
+                    "SMTP send is not configured. Add an `smtp:` block to "
+                    "config.yaml (or set SMTP_HOST/SMTP_USERNAME/SMTP_PASSWORD "
+                    "env vars) and restart the MCP server."
+                ),
+            }
+
+        imap = get_client_from_context(ctx)
+
+        # Determine effective From
+        effective_from = (
+            from_address
+            or smtp.config.from_address
+            or smtp.config.username
+            or imap.config.username
+        )
+        if not effective_from:
+            return {"status": "error", "error": "No usable From address available"}
+
+        # Build the message using the new helper in smtp_client
+        from imap_mcp.smtp_client import build_message
+        try:
+            message = build_message(
+                from_address=effective_from,
+                to=to or [],
+                subject=subject,
+                body=body,
+                cc=cc,
+                bcc=bcc,
+                body_html=body_html,
+                in_reply_to=in_reply_to,
+                references=references,
+            )
+        except ValueError as exc:
+            return {"status": "error", "error": f"Failed to build message: {exc}"}
+
+        # Send it
+        try:
+            send_result = smtp.send(
+                message,
+                imap_client=imap if append_to_sent else None,
+                append_to_sent=append_to_sent,
+            )
+        except Exception as exc:  # noqa: BLE001 - surface the SMTP error
+            logger.exception("SMTP send failed")
+            return {"status": "error", "error": f"SMTP send failed: {exc}"}
+
+        # Optional: delete the draft we just superseded
+        draft_deleted = None
+        if delete_draft_uid is not None:
+            draft_folder = delete_draft_folder
+            if draft_folder is None:
+                try:
+                    draft_folder = imap._get_drafts_folder()
+                except Exception:  # noqa: BLE001
+                    draft_folder = "Drafts"
+            try:
+                imap.delete_email(delete_draft_uid, draft_folder)
+                draft_deleted = {"folder": draft_folder, "uid": delete_draft_uid}
+                logger.info("Deleted superseded draft uid=%s in %s", delete_draft_uid, draft_folder)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not delete draft uid=%s: %s", delete_draft_uid, exc)
+                draft_deleted = {"folder": draft_folder, "uid": delete_draft_uid, "error": str(exc)}
+
+        return {
+            "status": send_result["status"],
+            "message_id": send_result["message_id"],
+            "from": send_result["from"],
+            "recipients": send_result["recipients"],
+            "sent_folder": send_result["sent_folder"],
+            "sent_uid": send_result["sent_uid"],
+            "append_error": send_result["append_error"],
+            "draft_deleted": draft_deleted,
+        }
