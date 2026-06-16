@@ -56,6 +56,8 @@ credentials.json
 
 # Configuration
 config.yaml*
+# Local per-account IMAP configs (account/server details — keep out of the public repo)
+config.gmail*.yaml
 # Runtime token/config dump - never commit (may contain real OAuth tokens)
 output.yaml
 

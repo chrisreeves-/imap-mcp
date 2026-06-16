@@ -2,7 +2,7 @@
 
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, Optional, Any, List, Tuple
 
 from imap_mcp.models import Email, EmailAttachment
@@ -225,7 +225,9 @@ def _extract_meeting_times(email_obj: Email) -> Tuple[Optional[datetime], Option
     # and add 1 hour for end time
     if not start_time and default_date:
         start_time = default_date
-        end_time = start_time.replace(hour=start_time.hour + 1)
+        # Use timedelta so the hour rolls over the day boundary (a start hour of
+        # 23 would make .replace(hour=24) raise ValueError).
+        end_time = start_time + timedelta(hours=1)
     
     return start_time, end_time
 

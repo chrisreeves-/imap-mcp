@@ -4,10 +4,13 @@ This module implements the required MCP protocol methods that are not directly
 supported by FastMCP but needed for Claude desktop compatibility.
 """
 
+import json
 import logging
 from typing import Dict, List, Any, Optional
 
 from mcp.server.fastmcp import FastMCP, Context
+
+from imap_mcp.resources import get_client_from_context
 
 logger = logging.getLogger(__name__)
 
@@ -38,25 +41,54 @@ def extend_server(server: FastMCP) -> FastMCP:
     
     # Register tools for Claude desktop compatibility
     @server.tool()
-    def email_search(query: str) -> Dict[str, Any]:
-        """Search for emails using a query string.
-        
+    def email_search(query: str, ctx: Context, limit: int = 10) -> Dict[str, Any]:
+        """Search for emails using a free-text query string.
+
+        Searches the message text across all available folders and returns
+        summaries of the matching emails (newest first).
+
         Args:
             query: Search query string
-            
+            ctx: MCP context
+            limit: Maximum number of results to return
+
         Returns:
-            Dict containing search results
+            Dict containing a ``results`` list of email summaries (or an
+            ``error`` string if the search failed).
         """
         logger.info(f"Searching emails with query: {query}")
-        
-        # Basic implementation - would be expanded in a real system
-        if hasattr(server, "_lifespan_context") and server._lifespan_context:
-            imap_client = server._lifespan_context.get("imap_client")
-            if imap_client:
-                # This would be replaced with actual search functionality
-                return {"results": "Search results would be returned here"}
-        
-        return {"results": "No results found"}
+
+        client = get_client_from_context(ctx)
+
+        results: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        for current_folder in client.list_folders():
+            try:
+                uids = client.search(["TEXT", query], folder=current_folder)
+                uids = sorted(uids, reverse=True)[:limit]
+                if not uids:
+                    continue
+                emails = client.fetch_emails(uids, folder=current_folder)
+                for uid, email_obj in emails.items():
+                    results.append({
+                        "uid": uid,
+                        "folder": current_folder,
+                        "from": str(email_obj.from_) if email_obj.from_ else None,
+                        "to": [str(addr) for addr in (email_obj.to or [])],
+                        "subject": email_obj.subject,
+                        "date": email_obj.date.isoformat() if email_obj.date else None,
+                        "has_attachments": len(email_obj.attachments) > 0,
+                    })
+            except Exception as e:  # noqa: BLE001
+                msg = f"Error searching folder {current_folder}: {e}"
+                logger.warning(msg)
+                errors.append(msg)
+
+        if errors and not results:
+            return {"error": "; ".join(errors)}
+
+        results.sort(key=lambda x: x.get("date") or "0", reverse=True)
+        return {"results": results[:limit]}
     
     # Register prompts
     @server.prompt()

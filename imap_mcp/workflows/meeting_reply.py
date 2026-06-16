@@ -53,22 +53,46 @@ def generate_meeting_reply_content(
         return _generate_decline_reply(subject, formatted_time, organizer, location, decline_reason)
 
 
+def _coerce_datetime(value: Any) -> Optional[datetime]:
+    """Coerce an ISO-format string into a datetime, leaving datetimes untouched.
+
+    Returns None for falsy values and for strings that cannot be parsed, so the
+    caller falls back to the generic "scheduled time" wording instead of
+    crashing.
+    """
+    if not value or isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            logger.warning(f"Could not parse meeting time from string: {value!r}")
+            return None
+    return None
+
+
 def _format_meeting_time(
-    start_time: Optional[datetime], 
+    start_time: Optional[datetime],
     end_time: Optional[datetime]
 ) -> str:
     """Format meeting time for display in reply.
-    
+
     Args:
         start_time: Meeting start time
         end_time: Meeting end time
-    
+
     Returns:
         Formatted time string
     """
+    # Times may arrive as ISO strings (e.g. from the public
+    # draft_meeting_reply_tool, which passes invite_details straight from the
+    # JSON caller) rather than datetime objects. Coerce them before use.
+    start_time = _coerce_datetime(start_time)
+    end_time = _coerce_datetime(end_time)
+
     if not start_time:
         return "scheduled time"
-    
+
     # Format just the start time if no end time
     if not end_time:
         return start_time.strftime("%A, %B %d, %Y at %I:%M %p")

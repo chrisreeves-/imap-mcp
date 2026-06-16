@@ -11,6 +11,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp import Context
 
 from imap_mcp.imap_client import ImapClient
+from imap_mcp.models import EmailAddress
 from imap_mcp.resources import get_client_from_context, get_smtp_client_from_context
 
 from typing import Dict
@@ -945,3 +946,182 @@ def register_tools(mcp: FastMCP, imap_client: ImapClient) -> None:
             "append_error": send_result["append_error"],
             "draft_deleted": draft_deleted,
         }
+
+
+# ---------------------------------------------------------------------------
+# Module-level meeting-invite helpers.
+#
+# The thin @mcp.tool() wrappers registered above (identify_meeting_invite_tool,
+# check_calendar_availability_tool, draft_meeting_reply_tool,
+# process_invite_email_tool) delegate to the functions below. They are defined
+# at module scope so they resolve as globals at call time and can be patched in
+# tests as imap_mcp.tools.<name>. Each one delegates to the existing, tested
+# workflow implementations rather than re-implementing the logic.
+# ---------------------------------------------------------------------------
+
+async def identify_meeting_invite(folder: str, uid: int, ctx: Context) -> Dict[str, Any]:
+    """Fetch an email and identify whether it is a meeting invite.
+
+    Args:
+        folder: Email folder name
+        uid: Email UID
+        ctx: MCP context
+
+    Returns:
+        Dictionary with keys:
+            - is_invite: True if the email is a meeting invite
+            - invite_details: Extracted meeting details (empty if not an invite)
+            - email: The fetched Email object
+    """
+    from imap_mcp.workflows.invite_parser import identify_meeting_invite_details
+
+    client = get_client_from_context(ctx)
+    email_obj = client.fetch_email(uid, folder)
+    if not email_obj:
+        raise ValueError(f"Email with UID {uid} not found in folder {folder}")
+
+    result = identify_meeting_invite_details(email_obj)
+    # Return a JSON-serializable summary of the email rather than the raw Email
+    # object, whose content/attachments may contain non-UTF8 bytes that break
+    # JSON serialization of the tool response.
+    email_summary = {
+        "uid": email_obj.uid,
+        "folder": folder,
+        "message_id": email_obj.message_id,
+        "subject": email_obj.subject,
+        "from": str(email_obj.from_) if email_obj.from_ else None,
+        "to": [str(addr) for addr in (email_obj.to or [])],
+        "date": email_obj.date.isoformat() if email_obj.date else None,
+        "flags": list(email_obj.flags or []),
+    }
+    return {
+        "is_invite": result.get("is_invite", False),
+        "invite_details": result.get("details", {}),
+        "email": email_summary,
+    }
+
+
+async def check_calendar_availability(
+    start_time: str, end_time: str, ctx: Context, availability_mode: str = "random"
+) -> Dict[str, Any]:
+    """Check calendar availability for a given time slot.
+
+    Args:
+        start_time: Meeting start time (datetime or ISO format string)
+        end_time: Meeting end time (datetime or ISO format string)
+        ctx: MCP context
+        availability_mode: Availability check mode (random, always_available,
+            always_busy, business_hours, weekdays)
+
+    Returns:
+        Dictionary with availability details (available, reason, alternative_times).
+    """
+    from imap_mcp.workflows.calendar_mock import check_mock_availability
+
+    return check_mock_availability(start_time, end_time, availability_mode)
+
+
+async def draft_meeting_reply(
+    invite_details: Dict[str, Any], availability_status: Any, ctx: Context
+) -> Dict[str, Any]:
+    """Draft a meeting reply (accept/decline) from invite details and availability.
+
+    Args:
+        invite_details: Dictionary with meeting invite details
+        availability_status: Availability result. Accepts either the dictionary
+            returned by check_calendar_availability or a plain boolean.
+        ctx: MCP context
+
+    Returns:
+        Dictionary with reply_subject, reply_body and reply_type.
+    """
+    from imap_mcp.workflows.meeting_reply import generate_meeting_reply_content
+
+    if isinstance(availability_status, bool):
+        # For a boolean decline there is no caller-supplied reason; provide a
+        # sensible default so the generated reply does not read "Reason: " with
+        # nothing after it.
+        reason = "" if availability_status else "Schedule conflict"
+        availability_status = {"available": availability_status, "reason": reason}
+
+    return generate_meeting_reply_content(invite_details, availability_status)
+
+
+async def process_invite_email(folder: str, uid: int, ctx: Context) -> Dict[str, Any]:
+    """Process a meeting invitation email end to end.
+
+    Identifies the invite, checks availability, drafts a reply and saves it as a
+    draft message.
+
+    Args:
+        folder: Email folder name
+        uid: Email UID
+        ctx: MCP context
+
+    Returns:
+        Dictionary describing the outcome (status, message, draft_uid, ...).
+    """
+    from imap_mcp.smtp_client import create_reply_mime
+
+    try:
+        identify_result = await identify_meeting_invite(folder, uid, ctx)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "message": str(exc)}
+
+    if not identify_result.get("is_invite"):
+        return {
+            "status": "not_invite",
+            "message": f"Email UID {uid} in folder {folder} is not a meeting invite",
+        }
+
+    invite_details = identify_result["invite_details"]
+    # identify_meeting_invite returns a JSON summary dict under "email"; the MIME
+    # reply builder below needs the real Email object, so re-fetch it.
+    imap = get_client_from_context(ctx)
+    email_obj = imap.fetch_email(uid, folder)
+    if not email_obj:
+        return {
+            "status": "error",
+            "message": f"Email with UID {uid} not found in folder {folder}",
+        }
+
+    try:
+        availability = await check_calendar_availability(
+            invite_details.get("start_time"),
+            invite_details.get("end_time"),
+            ctx,
+        )
+        reply_content = await draft_meeting_reply(invite_details, availability, ctx)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "message": str(exc)}
+
+    is_available = availability.get("available", False) if isinstance(availability, dict) else bool(availability)
+    reply_type = "accept" if is_available else "decline"
+
+    try:
+        imap = get_client_from_context(ctx)
+        if email_obj.to and len(email_obj.to) > 0:
+            reply_from = email_obj.to[0]
+        else:
+            reply_from = EmailAddress(name="Me", address=imap.config.username)
+
+        mime_message = create_reply_mime(
+            original_email=email_obj,
+            reply_to=reply_from,
+            body=reply_content["reply_body"],
+            subject=reply_content["reply_subject"],
+            reply_all=False,
+        )
+        draft_uid = imap.save_draft_mime(mime_message)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "message": str(exc)}
+
+    if not draft_uid:
+        return {"status": "error", "message": "Failed to save draft message"}
+
+    return {
+        "status": "draft_saved",
+        "draft_uid": draft_uid,
+        "reply_type": reply_type,
+        "summary": f"{reply_type.capitalize()} reply drafted for '{invite_details.get('subject', 'Meeting')}'",
+    }
