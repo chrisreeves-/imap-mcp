@@ -948,6 +948,320 @@ def register_tools(mcp: FastMCP, imap_client: ImapClient) -> None:
         }
 
 
+    # ------------------------------------------------------------------
+    # Attachment tools
+    # ------------------------------------------------------------------
+    def _select_attachment(email_obj, attachment_index, filename):
+        """Resolve which attachment to act on.
+
+        Returns (attachment, index, error_dict); exactly one of
+        (attachment, error_dict) is non-None.
+        """
+        atts = email_obj.attachments or []
+        listing = [
+            {
+                "attachment_index": i,
+                "filename": a.filename,
+                "content_type": a.content_type,
+                "size": a.size,
+            }
+            for i, a in enumerate(atts)
+        ]
+        if not atts:
+            return None, None, {"error": "Email has no attachments", "attachments": []}
+        if attachment_index is not None:
+            if attachment_index < 0 or attachment_index >= len(atts):
+                return None, None, {
+                    "error": (
+                        f"attachment_index {attachment_index} out of range "
+                        f"(email has {len(atts)} attachment(s))"
+                    ),
+                    "attachments": listing,
+                }
+            return atts[attachment_index], attachment_index, None
+        if filename is not None:
+            matches = [
+                i for i, a in enumerate(atts)
+                if (a.filename or "").lower() == filename.lower()
+            ]
+            if not matches:
+                return None, None, {
+                    "error": f"No attachment named '{filename}' found",
+                    "attachments": listing,
+                }
+            if len(matches) > 1:
+                return None, None, {
+                    "error": (
+                        f"Multiple attachments named '{filename}'; "
+                        f"use attachment_index instead"
+                    ),
+                    "attachments": listing,
+                }
+            return atts[matches[0]], matches[0], None
+        if len(atts) == 1:
+            return atts[0], 0, None
+        return None, None, {
+            "error": (
+                f"Email has multiple attachments ({len(atts)}); specify "
+                f"attachment_index or filename"
+            ),
+            "attachments": listing,
+        }
+
+    def _safe_save(content, save_dir, filename, overwrite):
+        """Write bytes to save_dir using only the basename; dedupe unless overwrite."""
+        base = os.path.basename(filename or "") or "attachment"
+        target_dir = os.path.abspath(os.path.expanduser(save_dir))
+        os.makedirs(target_dir, exist_ok=True)
+        path = os.path.join(target_dir, base)
+        if not overwrite:
+            root, ext = os.path.splitext(base)
+            n = 1
+            while os.path.exists(path):
+                path = os.path.join(target_dir, f"{root} ({n}){ext}")
+                n += 1
+        with open(path, "wb") as fh:
+            fh.write(content or b"")
+        return path
+
+    @mcp.tool()
+    async def download_attachment(
+        folder: str,
+        uid: int,
+        ctx: Context,
+        attachment_index: Optional[int] = None,
+        filename: Optional[str] = None,
+        save_dir: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> str:
+        """Download an email attachment to disk.
+
+        Fetches the message with BODY.PEEK[] (so it is NOT marked read), selects
+        one attachment, and writes its bytes to ``save_dir``.
+
+        Selection rules: if the email has exactly one attachment, no selector is
+        needed. Otherwise pass ``attachment_index`` (0-based) or ``filename``
+        (case-insensitive). If neither is given and there are multiple
+        attachments, returns an error object listing them.
+
+        Args:
+            folder: Folder containing the email (e.g. 'INBOX', 'Folders.AWS')
+            uid: Email UID (from search_emails)
+            ctx: MCP context
+            attachment_index: 0-based index to pick a specific attachment
+            filename: Pick an attachment by name (case-insensitive)
+            save_dir: Directory to save into (default: a fresh temp dir)
+            overwrite: Overwrite an existing same-named file (default False,
+                which de-duplicates as 'name (1).ext')
+
+        Returns:
+            JSON with filename, content_type, size_bytes, attachment_index and
+            saved_path -- or an error object.
+        """
+        import tempfile
+
+        client = get_client_from_context(ctx)
+        try:
+            email_obj = client.fetch_email(uid, folder)
+            if not email_obj:
+                return json.dumps(
+                    {"error": f"Email with UID {uid} not found in folder {folder}"},
+                    indent=2,
+                )
+            att, idx, err = _select_attachment(email_obj, attachment_index, filename)
+            if err is not None:
+                return json.dumps(err, indent=2)
+            if save_dir is None:
+                save_dir = tempfile.mkdtemp(prefix="imap_attach_")
+            saved_path = _safe_save(att.content, save_dir, att.filename, overwrite)
+            return json.dumps(
+                {
+                    "filename": att.filename,
+                    "content_type": att.content_type,
+                    "size_bytes": att.size,
+                    "attachment_index": idx,
+                    "saved_path": saved_path,
+                },
+                indent=2,
+                default=str,
+            )
+        except ConnectionError as ce:
+            logger.error(f"Connection error downloading attachment: {ce}")
+            return json.dumps({"error": f"Connection error: {ce}"}, indent=2)
+        except Exception as e:
+            logger.error(
+                f"Error downloading attachment (uid={uid}, folder={folder}): {e}"
+            )
+            return json.dumps({"error": f"Error: {e}"}, indent=2)
+
+    @mcp.tool()
+    async def read_attachment(
+        folder: str,
+        uid: int,
+        ctx: Context,
+        attachment_index: Optional[int] = None,
+        filename: Optional[str] = None,
+        max_chars: int = 50000,
+    ) -> str:
+        """Read an email attachment and return its extracted text.
+
+        Fetches the message with BODY.PEEK[] (NOT marked read), selects one
+        attachment (same selection rules as download_attachment), and extracts
+        readable text based on type:
+          - PDF -> text via pypdf (per page)
+          - .docx -> paragraphs and table cells via python-docx
+          - .xlsx -> cell values via openpyxl (per sheet)
+          - text / csv / json / html / xml / calendar -> decoded text
+          - anything else -> not extractable; use download_attachment instead
+
+        To list an email's attachments, call this on an email that has several
+        without a selector -- the error object returns the full attachment list.
+
+        Args:
+            folder: Folder containing the email
+            uid: Email UID (from search_emails)
+            ctx: MCP context
+            attachment_index: 0-based index to pick a specific attachment
+            filename: Pick an attachment by name (case-insensitive)
+            max_chars: Truncate returned text to this many characters (default 50000)
+
+        Returns:
+            JSON with filename, content_type, size_bytes, attachment_index,
+            extraction_method, truncated, text and (where relevant) page_count /
+            sheet_names -- or an error object.
+        """
+        client = get_client_from_context(ctx)
+        try:
+            email_obj = client.fetch_email(uid, folder)
+            if not email_obj:
+                return json.dumps(
+                    {"error": f"Email with UID {uid} not found in folder {folder}"},
+                    indent=2,
+                )
+            att, idx, err = _select_attachment(email_obj, attachment_index, filename)
+            if err is not None:
+                return json.dumps(err, indent=2)
+
+            data = att.content or b""
+            ctype = (att.content_type or "").lower()
+            name_lower = (att.filename or "").lower()
+            method = None
+            text = None
+            extra = {}
+
+            def _is(ext, *ctypes):
+                return name_lower.endswith(ext) or any(c in ctype for c in ctypes)
+
+            if _is(".pdf", "application/pdf", "pdf"):
+                import io as _io
+                from pypdf import PdfReader
+
+                reader = PdfReader(_io.BytesIO(data))
+                pages = []
+                for p in reader.pages:
+                    try:
+                        pages.append(p.extract_text() or "")
+                    except Exception as pe:
+                        pages.append(f"[page extraction error: {pe}]")
+                text = "\n\n".join(
+                    f"--- page {i + 1} ---\n{pg}" for i, pg in enumerate(pages)
+                )
+                method = "pypdf"
+                extra["page_count"] = len(reader.pages)
+            elif _is(".docx", "wordprocessingml", "officedocument.wordprocessing"):
+                import io as _io
+                import docx as _docx
+
+                doc = _docx.Document(_io.BytesIO(data))
+                lines = [p.text for p in doc.paragraphs]
+                for tbl in doc.tables:
+                    for row in tbl.rows:
+                        lines.append("\t".join(c.text for c in row.cells))
+                text = "\n".join(lines)
+                method = "python-docx"
+            elif _is(".xlsx", "spreadsheetml", "officedocument.spreadsheet"):
+                import io as _io
+                import openpyxl as _openpyxl
+
+                wb = _openpyxl.load_workbook(
+                    _io.BytesIO(data), read_only=True, data_only=True
+                )
+                out = []
+                for ws in wb.worksheets:
+                    out.append(f"=== sheet: {ws.title} ===")
+                    for row in ws.iter_rows(values_only=True):
+                        cells = ["" if v is None else str(v) for v in row]
+                        if any(c != "" for c in cells):
+                            out.append("\t".join(cells))
+                text = "\n".join(out)
+                method = "openpyxl"
+                extra["sheet_names"] = list(wb.sheetnames)
+            elif (
+                ctype.startswith("text/")
+                or _is(".txt")
+                or _is(".csv", "csv")
+                or _is(".json", "json")
+                or _is(".html", "html")
+                or _is(".htm")
+                or _is(".xml", "xml")
+                or _is(".ics", "calendar")
+                or _is(".md")
+                or _is(".log")
+            ):
+                for enc in ("utf-8", "utf-16", "latin-1"):
+                    try:
+                        text = data.decode(enc)
+                        method = f"decode:{enc}"
+                        break
+                    except Exception:
+                        continue
+                if text is None:
+                    text = data.decode("utf-8", errors="replace")
+                    method = "decode:utf-8-replace"
+            else:
+                return json.dumps(
+                    {
+                        "error": (
+                            f"Attachment '{att.filename}' ({att.content_type}) is not "
+                            f"a text-extractable type; use download_attachment to save it"
+                        ),
+                        "filename": att.filename,
+                        "content_type": att.content_type,
+                        "size_bytes": att.size,
+                        "attachment_index": idx,
+                    },
+                    indent=2,
+                )
+
+            truncated = False
+            if text is not None and len(text) > max_chars:
+                text = (
+                    text[:max_chars]
+                    + f"\n\n[...truncated, {len(text) - max_chars} more chars]"
+                )
+                truncated = True
+
+            result = {
+                "filename": att.filename,
+                "content_type": att.content_type,
+                "size_bytes": att.size,
+                "attachment_index": idx,
+                "extraction_method": method,
+                "truncated": truncated,
+                "text": text,
+            }
+            result.update(extra)
+            return json.dumps(result, indent=2, default=str)
+        except ConnectionError as ce:
+            logger.error(f"Connection error reading attachment: {ce}")
+            return json.dumps({"error": f"Connection error: {ce}"}, indent=2)
+        except Exception as e:
+            logger.error(
+                f"Error reading attachment (uid={uid}, folder={folder}): {e}"
+            )
+            return json.dumps({"error": f"Error extracting attachment: {e}"}, indent=2)
+
+
 # ---------------------------------------------------------------------------
 # Module-level meeting-invite helpers.
 #
