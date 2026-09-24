@@ -510,6 +510,178 @@ def register_tools(mcp: FastMCP, imap_client: ImapClient) -> None:
             return json.dumps({"error": f"Error: {e}"}, indent=2)
 
     @mcp.tool()
+    async def download_attachment(
+        folder: str,
+        uid: int,
+        ctx: Context,
+        attachment_index: Optional[int] = None,
+        filename: Optional[str] = None,
+        save_dir: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> str:
+        """Download one attachment from an email to local disk.
+
+        Fetches the email with IMAP BODY.PEEK[] (does NOT mark it read),
+        selects an attachment, and writes its decoded bytes to a file.
+
+        Identify the attachment by either ``attachment_index`` (0-based,
+        matching the order in ``get_email``'s ``attachments`` array) or
+        ``filename`` (case-insensitive exact match). If the email has exactly
+        one attachment, both may be omitted.
+
+        Args:
+            folder: Folder containing the email (e.g. 'INBOX', 'Folders.AWS')
+            uid: Email UID (from search_emails results)
+            ctx: MCP context
+            attachment_index: 0-based index into the email's attachment list
+            filename: Attachment filename to match (case-insensitive)
+            save_dir: Directory to write into. Defaults to the
+                IMAP_ATTACHMENT_DIR env var, else ~/Downloads. Created if
+                missing.
+            overwrite: Overwrite an existing file. When False (default) a
+                numeric suffix is added so existing files are never clobbered.
+
+        Returns:
+            JSON with: saved_path, filename, content_type, size_bytes,
+            attachment_index, and the email's subject/uid/folder. On failure,
+            a JSON object with an "error" key (and "attachments" listing the
+            available choices when selection is ambiguous).
+        """
+        client = get_client_from_context(ctx)
+
+        try:
+            email_obj = client.fetch_email(uid, folder)
+            if not email_obj:
+                return json.dumps({
+                    "error": f"Email with UID {uid} not found in folder {folder}"
+                }, indent=2)
+
+            attachments = email_obj.attachments or []
+            if not attachments:
+                return json.dumps({
+                    "error": f"Email UID {uid} in {folder} has no attachments"
+                }, indent=2)
+
+            def _choices() -> List[Dict[str, Any]]:
+                return [
+                    {
+                        "attachment_index": i,
+                        "filename": a.filename,
+                        "content_type": a.content_type,
+                        "size": a.size,
+                    }
+                    for i, a in enumerate(attachments)
+                ]
+
+            # Resolve which attachment to download.
+            if attachment_index is not None:
+                if attachment_index < 0 or attachment_index >= len(attachments):
+                    return json.dumps({
+                        "error": (
+                            f"attachment_index {attachment_index} out of range "
+                            f"(email has {len(attachments)} attachment(s))"
+                        ),
+                        "attachments": _choices(),
+                    }, indent=2)
+                idx = attachment_index
+            elif filename is not None:
+                matches = [
+                    i for i, a in enumerate(attachments)
+                    if (a.filename or "").lower() == filename.lower()
+                ]
+                if not matches:
+                    return json.dumps({
+                        "error": f"No attachment named {filename!r}",
+                        "attachments": _choices(),
+                    }, indent=2)
+                if len(matches) > 1:
+                    return json.dumps({
+                        "error": (
+                            f"{len(matches)} attachments named {filename!r}; "
+                            "use attachment_index to disambiguate"
+                        ),
+                        "attachments": _choices(),
+                    }, indent=2)
+                idx = matches[0]
+            elif len(attachments) == 1:
+                idx = 0
+            else:
+                return json.dumps({
+                    "error": (
+                        "Email has multiple attachments; specify "
+                        "attachment_index or filename"
+                    ),
+                    "attachments": _choices(),
+                }, indent=2)
+
+            att = attachments[idx]
+            if att.content is None:
+                return json.dumps({
+                    "error": (
+                        f"Attachment {idx} ({att.filename!r}) has no decodable "
+                        "content"
+                    ),
+                }, indent=2)
+
+            # Resolve and create the destination directory.
+            target_dir = (
+                save_dir
+                or os.environ.get("IMAP_ATTACHMENT_DIR")
+                or os.path.join(os.path.expanduser("~"), "Downloads")
+            )
+            target_dir = os.path.abspath(os.path.expanduser(target_dir))
+            os.makedirs(target_dir, exist_ok=True)
+
+            # Sanitize the filename: basename only, no path separators or
+            # parent refs, so a crafted attachment name cannot escape the dir.
+            safe_name = os.path.basename(att.filename or f"attachment_{idx}")
+            safe_name = safe_name.replace("\x00", "").strip().lstrip(".")
+            if not safe_name or safe_name in (".", ".."):
+                safe_name = f"attachment_{idx}"
+
+            dest = os.path.join(target_dir, safe_name)
+            if not overwrite:
+                root, ext = os.path.splitext(safe_name)
+                n = 1
+                while os.path.exists(dest):
+                    dest = os.path.join(target_dir, f"{root} ({n}){ext}")
+                    n += 1
+
+            with open(dest, "wb") as fh:
+                fh.write(att.content)
+
+            logger.info(
+                "Downloaded attachment uid=%s %r -> %s (%d bytes)",
+                uid, att.filename, dest, len(att.content),
+            )
+
+            return json.dumps({
+                "saved_path": dest,
+                "filename": att.filename,
+                "content_type": att.content_type,
+                "size_bytes": len(att.content),
+                "attachment_index": idx,
+                "uid": email_obj.uid,
+                "folder": email_obj.folder,
+                "subject": email_obj.subject,
+            }, indent=2, default=str)
+
+        except ValueError as ve:
+            logger.error(f"Validation error downloading attachment: {ve}")
+            return json.dumps({"error": f"Validation error: {ve}"}, indent=2)
+        except ConnectionError as ce:
+            logger.error(f"Connection error downloading attachment: {ce}")
+            return json.dumps({"error": f"Connection error: {ce}"}, indent=2)
+        except OSError as oe:
+            logger.error(f"Filesystem error downloading attachment: {oe}")
+            return json.dumps({"error": f"Filesystem error: {oe}"}, indent=2)
+        except Exception as e:
+            logger.error(
+                f"Error downloading attachment uid={uid} from {folder}: {e}"
+            )
+            return json.dumps({"error": f"Error: {e}"}, indent=2)
+
+    @mcp.tool()
     async def search_emails(
         query: str,
         ctx: Context,
